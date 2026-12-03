@@ -3,7 +3,6 @@
 *.py[cod]
 *.so
 *.cfg
-!.isort.cfg
 !setup.cfg
 *.orig
 *.log
@@ -53,4 +52,3 @@ MANIFEST
 .venv*/
 venv/
 .conda*/
-.python-version

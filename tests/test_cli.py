@@ -234,10 +234,11 @@ def test_env_int_with_value():
 
 
 def test_main_with_command(capsys):
-    with patch("eth_pretty_events.cli.load_events") as mock_load_events, patch(
-        "eth_pretty_events.cli.render_events"
-    ) as mock_render_events, patch("eth_pretty_events.cli.setup_rendering_env") as mock_setup_rendering_env:
-
+    with (
+        patch("eth_pretty_events.cli.load_events") as mock_load_events,
+        patch("eth_pretty_events.cli.render_events") as mock_render_events,
+        patch("eth_pretty_events.cli.setup_rendering_env") as mock_setup_rendering_env,
+    ):
         mock_load_events.return_value = 25
         main(["load_events", str(os.path.dirname(__file__) / Path("abis"))])
         captured = capsys.readouterr()

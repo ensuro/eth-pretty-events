@@ -61,8 +61,7 @@ def test_role_unhash(setup_environment):
     name = env.globals["b32_rainbow"][hash]
     value = Hash(value=hash)
     assert role(env, value) == (
-        f"[{name}](https://emn178.github.io/online-tools/keccak_256.html"
-        f"?input={name}&input_type=utf-8&output_type=hex)"
+        f"[{name}](https://emn178.github.io/online-tools/keccak_256.html?input={name}&input_type=utf-8&output_type=hex)"
     )
 
 

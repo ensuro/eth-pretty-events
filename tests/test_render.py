@@ -73,14 +73,16 @@ def test_render_uses_second_template_when_first_fails(caplog):
     on_error_template = "generic-event-on-error.md.j2"
     templates = [generic_template, on_error_template]
 
-    with patch.object(
-        env,
-        "get_template",
-        side_effect=lambda name: (
-            Exception("Mocked failure") if name == generic_template else Environment.get_template(env, name)
+    with (
+        patch.object(
+            env,
+            "get_template",
+            side_effect=lambda name: (
+                Exception("Mocked failure") if name == generic_template else Environment.get_template(env, name)
+            ),
         ),
-    ), caplog.at_level("WARNING"):
-
+        caplog.at_level("WARNING"),
+    ):
         result = render(env, transfer_event, templates)
 
         assert result is not None

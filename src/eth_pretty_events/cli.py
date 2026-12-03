@@ -21,8 +21,10 @@ from web3.exceptions import ExtraDataLengthError
 from web3.middleware import ExtraDataToPOAMiddleware
 from web3.providers.persistent import WebSocketProvider
 
-from . import discord  # noqa - To load the discord output
-from . import print_output  # noqa - To load the print output
+from . import (
+    discord,  # noqa - To load the discord output
+    print_output,  # noqa - To load the print output
+)
 
 try:
     from . import pubsub  # noqa - To load the pubsub output
@@ -472,7 +474,7 @@ def _env_alchemy_keys(env) -> dict:
     for var, value in env.items():
         if var.startswith("ALCHEMY_WEBHOOK_") and var.endswith("_ID"):
             try:
-                key = env[f"{var[:-len('_ID')]}_KEY"]
+                key = env[f"{var[: -len('_ID')]}_KEY"]
             except KeyError:
                 raise ValueError(f"Missing key for {var}")
             keys[value] = key
@@ -574,8 +576,7 @@ def parse_args(args):
         metavar="<alchemy-input-json|txhash|txt_file|subscription_yaml|block|block_range>",
         type=str,
         help=(
-            "Alchemy JSON file, TX Transaction, txt file with tx hashes, "
-            "subscription YAML, block number or block range"
+            "Alchemy JSON file, TX Transaction, txt file with tx hashes, subscription YAML, block number or block range"
         ),
     )
 

@@ -1,0 +1,3 @@
+# Runtime dependencies are declared in setup.cfg (install_requires).
+# This file lets uv pin them for OSV-Scanner and reproducible installs.
+.
