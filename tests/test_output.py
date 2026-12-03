@@ -21,7 +21,7 @@ def dummy_output(queue):
 
 def test_outputbase_register(dummy_output):
     assert "dummy" in OutputBase.OUTPUT_REGISTRY
-    assert OutputBase.OUTPUT_REGISTRY["dummy"] == type(dummy_output)
+    assert OutputBase.OUTPUT_REGISTRY["dummy"] is type(dummy_output)
 
 
 def test_outputbase_build_output(queue):

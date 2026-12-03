@@ -191,7 +191,6 @@ def test_run_sync_with_valid_messages(dummy_renv, template_rules, template_loade
     add_filters(dummy_renv.jinja_env)
     url = "discord://?from_env=DISCORD_URL"
     with patch("requests.Session.post", return_value=MagicMock(status_code=200)) as mock_post:
-
         with patch.dict("os.environ", {"DISCORD_URL": "https://discord.com/api/webhooks/test"}):
             output = DiscordOutput(urlparse(url), dummy_renv)
 
@@ -313,7 +312,6 @@ def test_run_sync_with_warning_logs(
     add_filters(dummy_renv.jinja_env)
     url = "discord://?from_env=DISCORD_URL&max_attempts=2&retry_time=1"
     with patch("requests.Session.post", return_value=MagicMock(status_code=500, content=b"Internal Server Error")):
-
         with patch.dict("os.environ", {"DISCORD_URL": "https://discord.com/api/webhooks/test"}):
             output = DiscordOutput(urlparse(url), dummy_renv)
             raw_logs = [{} for _ in alchemy_sample_events]  # Not used in this test, just needs to be the same length

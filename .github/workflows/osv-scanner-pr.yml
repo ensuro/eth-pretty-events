@@ -1,0 +1,25 @@
+name: OSV-Scanner PR Scan
+
+on:
+  pull_request:
+    branches: [main]
+  merge_group:
+    branches: [main]
+
+permissions:
+  # Only need to read contents
+  contents: read
+  # Required to post/update the sticky results comment on the PR
+  pull-requests: write
+
+jobs:
+  scan-pr:
+    # Full scan (not PR-delta): fails on ANY known vulnerability, including pre-existing ones
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ensuro/github-actions/osv-scanner@v3
+        with:
+          comment: true
+          # Match the headerless sticky comment used by the previous workflow
+          comment-header: ''
