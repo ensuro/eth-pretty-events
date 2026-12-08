@@ -209,7 +209,6 @@ class NamedTupleDictMixin:
 
 
 class ABITupleMixin(NamedTupleDictMixin):
-
     @classmethod
     def from_args(cls: Type[ArgsTuple], args) -> ArgsTuple:
         field_values = []

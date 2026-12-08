@@ -21,15 +21,17 @@ jobs:
     timeout-minutes: 10
 
     steps:
-      - uses: actions/checkout@v3
+      - uses: actions/checkout@v7
       - name: Set up Python
-        uses: actions/setup-python@v3
+        uses: actions/setup-python@v7
         with:
-          python-version: "3.12"
-      - name: Install tox
-        run: pip install tox
+          python-version: "3.13"
+      - name: Install tox, tox-uv and uv
+        run: pip install tox tox-uv uv
+      - name: Lint and test
+        run: tox -e lint,format,py313
       - name: Build package
-        run: tox -e lint,test,build
+        run: tox -e build
       - name: Publish package
         uses: pypa/gh-action-pypi-publish@27b31702a0e7fc50959f5ad993c78deac1bdfc29
         with:

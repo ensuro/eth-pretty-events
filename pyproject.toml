@@ -8,5 +8,18 @@ build-backend = "setuptools.build_meta"
 # check out https://github.com/pypa/setuptools_scm
 version_scheme = "no-guess-dev"
 
-[tool.black]
+[tool.uv]
+exclude-newer = "14 days"
+
+[tool.ruff]
 line-length = 120
+target-version = "py313"
+src = ["src"]
+
+[tool.ruff.lint]
+select = ["E", "W", "F", "I"]
+ignore = ["E203"]
+exclude = [".tox", "build", "dist", ".eggs"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["eth_pretty_events"]

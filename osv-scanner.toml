@@ -1,0 +1,6 @@
+# OSV-Scanner configuration
+# See https://google.github.io/osv-scanner/configuration/ for the full schema.
+#
+# Convention: every ignored vulnerability must have an `ignoreUntil` date (default 2 months)
+# and a rationale explaining when/how the exception should be resolved.
+# Prefer a cooldown bypass (`exclude-newer-package` in pyproject.toml) for security fixes.

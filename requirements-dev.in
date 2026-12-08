@@ -1,0 +1,12 @@
+-r requirements.txt
+
+# Project and all extras, plus documentation dependencies
+.[testing,flask,pubsub,templates]
+-r docs/requirements.txt
+
+# Development tooling
+uv
+ruff
+tox
+tox-uv
+pre-commit

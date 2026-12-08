@@ -59,8 +59,7 @@ class DiscordOutput(OutputBase):
                                 await asyncio.sleep(self.retry_time)
                             else:
                                 _logger.error(
-                                    f"Discord response body: {await response.text()} "
-                                    f"- Payload: {json.dumps(message)}"
+                                    f"Discord response body: {await response.text()} - Payload: {json.dumps(message)}"
                                 )
                 queue.task_done()
 
