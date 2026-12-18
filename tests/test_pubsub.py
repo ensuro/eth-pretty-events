@@ -13,6 +13,7 @@ from eth_pretty_events.pubsub import (
     PubSubRawLogsOutput,
 )
 from eth_pretty_events.types import (
+    Address,
     Block,
     Chain,
     DecodeEventError,
@@ -66,6 +67,124 @@ def _log_with_event(event_name):
         Event(address="0x742d35cc6634c0532925a3b844bc454e4438f44e", args=None, tx=None, name=event_name, log_index=0)
     ]
     return log
+
+
+LP_TOKEN = "0x1111111111111111111111111111111111111111"
+OTHER_TOKEN = "0x2222222222222222222222222222222222222222"
+
+
+def _transfer_args(value=1000):
+    abi_components = [
+        {"name": "from_", "type": "address"},
+        {"name": "to", "type": "address"},
+        {"name": "value", "type": "uint256"},
+    ]
+    Args = make_abi_namedtuple("Transfer", abi_components)
+    return Args(
+        from_="0x742d35cc6634c0532925a3b844bc454e4438f44e",
+        to="0xde0b295669a9fd93d5f28d9ec85e40f4cb697bae",
+        value=value,
+    )
+
+
+def _log_with_transfer_events(*addresses):
+    tx = Tx(
+        hash=Hash("0x4c0883a6910395bae0f94c2e1d2c37bd2e8d6c5797b7c3f8d36dd05e5f13606f"),
+        index=0,
+        block=Block(
+            hash=Hash("0x5d7c5e1ce2f3410de4c99f172ddfcb087a821440134d25e7ab8353ce57e770cc"),
+            timestamp=1635600000,
+            number=123456,
+            chain=Chain(id=1, name="Ethereum Mainnet"),
+        ),
+    )
+    log = DecodedTxLogs(tx=tx, raw_logs=[])
+    log.decoded_logs = [
+        Event(address=Address(address), args=_transfer_args(), tx=None, name="Transfer", log_index=i)
+        for i, address in enumerate(addresses)
+    ]
+    return log
+
+
+def _lp_activity_rules():
+    return [
+        TemplateRule(
+            template="ERC20-transfer.md.j2",
+            match=EventFilter.from_config({"address": LP_TOKEN}),
+            tags=["LPActivity"],
+        ),
+        TemplateRule(
+            template="ERC20-transfer.md.j2",
+            match=EventFilter.from_config({"address": OTHER_TOKEN}),
+            tags=["Ensuro"],
+        ),
+    ]
+
+
+def test_pubsub_decoded_logs_output_filters_events_by_tags(mock_future):
+    renv = _renv_with_rules(_lp_activity_rules())
+    url = urlparse("pubsubdecodedlogs://?project_id=test_project&topic=test_topic&dry_run=false&tags=LPActivity")
+
+    with patch("eth_pretty_events.pubsub.pubsub_v1.PublisherClient") as mock_publisher:
+        mock_publisher_instance = mock_publisher.return_value
+        mock_publisher_instance.topic_path.return_value = "projects/test_project/topics/test_topic"
+        mock_publisher_instance.publish.return_value = mock_future()
+        output = PubSubDecodedLogsOutput(url, renv)
+
+        asyncio.run(output.send_to_output(_log_with_transfer_events(OTHER_TOKEN, LP_TOKEN)))
+
+        _, kwargs = mock_publisher_instance.publish.call_args
+        assert kwargs == {"tag_LPActivity": "true"}
+        published_message = json.loads(mock_publisher_instance.publish.call_args.args[1])
+        assert [log["address"].lower() for log in published_message["decodedLogs"]] == [LP_TOKEN]
+
+
+def test_pubsub_decoded_logs_output_does_not_publish_without_tagged_events(mock_future):
+    renv = _renv_with_rules(_lp_activity_rules())
+    url = urlparse("pubsubdecodedlogs://?project_id=test_project&topic=test_topic&dry_run=false&tags=LPActivity")
+
+    with patch("eth_pretty_events.pubsub.pubsub_v1.PublisherClient") as mock_publisher:
+        mock_publisher_instance = mock_publisher.return_value
+        mock_publisher_instance.topic_path.return_value = "projects/test_project/topics/test_topic"
+        output = PubSubDecodedLogsOutput(url, renv)
+
+        asyncio.run(output.send_to_output(_log_with_transfer_events(OTHER_TOKEN)))
+
+        mock_publisher_instance.publish.assert_not_called()
+
+
+def test_pubsub_decoded_logs_output_without_tags_publishes_all_events(mock_future):
+    renv = _renv_with_rules(_lp_activity_rules())
+    url = urlparse("pubsubdecodedlogs://?project_id=test_project&topic=test_topic&dry_run=false")
+
+    with patch("eth_pretty_events.pubsub.pubsub_v1.PublisherClient") as mock_publisher:
+        mock_publisher_instance = mock_publisher.return_value
+        mock_publisher_instance.topic_path.return_value = "projects/test_project/topics/test_topic"
+        mock_publisher_instance.publish.return_value = mock_future()
+        output = PubSubDecodedLogsOutput(url, renv)
+
+        asyncio.run(output.send_to_output(_log_with_transfer_events(OTHER_TOKEN, LP_TOKEN)))
+
+        published_message = json.loads(mock_publisher_instance.publish.call_args.args[1])
+        assert len(published_message["decodedLogs"]) == 2
+
+
+def test_pubsub_decoded_logs_output_respects_null_template_filter(mock_future):
+    rules = [
+        TemplateRule(template=None, match=EventFilter.from_config({"address": LP_TOKEN}), tags=["LPActivity"]),
+        *_lp_activity_rules(),
+    ]
+    renv = _renv_with_rules(rules)
+    url = urlparse("pubsubdecodedlogs://?project_id=test_project&topic=test_topic&dry_run=false&tags=LPActivity")
+
+    with patch("eth_pretty_events.pubsub.pubsub_v1.PublisherClient") as mock_publisher:
+        mock_publisher_instance = mock_publisher.return_value
+        mock_publisher_instance.topic_path.return_value = "projects/test_project/topics/test_topic"
+        output = PubSubDecodedLogsOutput(url, renv)
+
+        asyncio.run(output.send_to_output(_log_with_transfer_events(LP_TOKEN)))
+
+        mock_publisher_instance.publish.assert_not_called()
 
 
 def test_pubsub_output_tags_of_matching_rules_become_attributes(mock_future):
