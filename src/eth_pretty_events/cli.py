@@ -14,6 +14,8 @@ from typing import Any, Iterable, Iterator, List, Optional, Sequence, Tuple
 import jinja2
 import websockets
 import yaml
+from eth_utils.address import to_checksum_address
+from hexbytes import HexBytes
 from web3 import AsyncWeb3, Web3
 from web3 import types as web3types
 from web3._utils.encoding import Web3JsonEncoder
@@ -43,6 +45,28 @@ __copyright__ = "Guillermo M. Narvaja"
 __license__ = "MIT"
 
 _logger = logging.getLogger(__name__)
+
+
+def _to_int(value: Any) -> int:
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str):
+        return int(value, 16) if value.startswith(("0x", "0X")) else int(value)
+    return int.from_bytes(value, "big")
+
+
+def _normalize_raw_log(raw_log: web3types.LogReceipt) -> web3types.LogReceipt:
+    return {
+        **raw_log,
+        "address": to_checksum_address(raw_log["address"]),
+        "topics": [HexBytes(topic) for topic in raw_log["topics"]],
+        "data": HexBytes(raw_log["data"]),
+        "blockHash": HexBytes(raw_log["blockHash"]),
+        "transactionHash": HexBytes(raw_log["transactionHash"]),
+        "blockNumber": _to_int(raw_log["blockNumber"]),
+        "transactionIndex": _to_int(raw_log["transactionIndex"]),
+        "logIndex": _to_int(raw_log["logIndex"]),
+    }
 
 
 def load_events(args):
@@ -182,7 +206,12 @@ async def _do_listen_events(
 
             # Adds the block to the tree
             raw_block = payload["result"]
-            block = Block(Hash(raw_block["hash"]), raw_block["timestamp"], raw_block["number"], renv.chain)
+            block = Block(
+                Hash(raw_block["hash"]),
+                _to_int(raw_block["timestamp"]),
+                _to_int(raw_block["number"]),
+                renv.chain,
+            )
             timestamp_cache[block.hash] = block.timestamp
             parent_hash = Hash(raw_block["parentHash"])
             fork_number = block_tree.add_block(block.number, parent_hash, block.hash)
@@ -210,11 +239,11 @@ async def _do_listen_events(
                         block.timestamp = timestamp_cache[block.hash]
                     await raw_logs.put((block, [pl["result"] for pl in payloads]))
         else:
-            raw_log: web3types.LogReceipt = payload["result"]
+            raw_log = _normalize_raw_log(payload["result"])
             block_hash = Hash(raw_log["blockHash"])
             timestamp = timestamp_cache.get(block_hash, None)
             block = Block(block_hash, timestamp, raw_log["blockNumber"], renv.chain)
-            waitlist_logs[block].append(payload)
+            waitlist_logs[block].append({**payload, "result": raw_log})
 
     assert w3.is_connected()
 
