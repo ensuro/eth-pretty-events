@@ -1,21 +1,28 @@
 import argparse
+import asyncio
 import json
 import os
 from collections import namedtuple
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
+from eth_utils.address import to_checksum_address
+from hexbytes import HexBytes
 from web3 import Web3
 from web3.exceptions import ExtraDataLengthError
 from web3.middleware import ExtraDataToPOAMiddleware
 
 from eth_pretty_events import address_book, decode_events
+from eth_pretty_events.block_tree import BlockTree
 from eth_pretty_events.cli import (
+    _do_listen_events,
     _env_alchemy_keys,
     _env_globals,
     _env_int,
     _env_list,
+    _normalize_raw_log,
     _setup_address_book,
     _setup_web3,
     load_events,
@@ -352,3 +359,173 @@ def test_render_events_txt_file_tx_not_found(mock_renv, tmp_path):
     with patch.object(decode_events, "decode_events_from_tx", side_effect=TransactionNotFound(TX_HASH_1)):
         with pytest.raises(TransactionNotFound):
             render_events(mock_renv, str(file_path))
+
+
+INVENTED_TOKEN_ADDRESS = "0x1234567890abcdef1234567890abcdef12345678"
+
+
+class _FakeSubscriptionEth:
+    def __init__(self, header_sub_id="sub-headers"):
+        self.header_sub_id = header_sub_id
+        self.calls = []
+
+    async def subscribe(self, *args, **kwargs):
+        self.calls.append((args, kwargs))
+        return self.header_sub_id
+
+
+class _FakeSubscriptionSocket:
+    def __init__(self, payloads):
+        self.payloads = payloads
+
+    async def process_subscriptions(self):
+        for payload in self.payloads:
+            yield payload
+
+
+class _FakeAsyncWeb3:
+    def __init__(self, payloads):
+        self.eth = _FakeSubscriptionEth()
+        self.socket = _FakeSubscriptionSocket(payloads)
+
+    def is_connected(self):
+        return True
+
+
+def _subscription_renv(n_confirmations=1):
+    return SimpleNamespace(
+        chain=Chain(id=137, name="Polygon"),
+        args=SimpleNamespace(block_tree_cleanup=1000, n_confirmations=n_confirmations),
+    )
+
+
+def _ankr_new_head(hash_suffix, parent_hash_suffix, number, timestamp):
+    return {
+        "hash": "0x" + hash_suffix * 32,
+        "parentHash": "0x" + parent_hash_suffix * 32,
+        "number": number,
+        "timestamp": timestamp,
+        # Fields present in ANKR Polygon newHeads but unknown to web3's block formatter.
+        "blockAccessListHash": "0x" + "aa" * 32,
+        "proofOfAuthorityData": "0xdeadbeef",
+        "slotNumber": "0x123",
+    }
+
+
+def test_normalize_raw_log_accepts_formatted_values():
+    raw_log = {
+        "address": to_checksum_address(INVENTED_TOKEN_ADDRESS),
+        "topics": [HexBytes("0x" + "aa" * 32)],
+        "data": HexBytes("0x1234"),
+        "blockNumber": 100,
+        "transactionHash": HexBytes("0x" + "bb" * 32),
+        "transactionIndex": 2,
+        "blockHash": HexBytes("0x" + "11" * 32),
+        "logIndex": 3,
+        "removed": False,
+    }
+
+    assert _normalize_raw_log(raw_log) == raw_log
+
+
+@pytest.mark.asyncio
+async def test_listen_events_normalizes_hex_header_quantities():
+    head1 = _ankr_new_head("11", "00", "0xc00fee", "0x6b293ef6")
+    head2 = _ankr_new_head("22", "11", "0xc00fef", "0x6b293ef8")
+    raw_log = {
+        "address": INVENTED_TOKEN_ADDRESS,
+        "topics": [],
+        "data": "0x",
+        "blockNumber": 0xC00FEE,
+        "transactionHash": "0x" + "bb" * 32,
+        "transactionIndex": 0,
+        "blockHash": head1["hash"],
+        "logIndex": 0,
+        "removed": False,
+    }
+    w3 = _FakeAsyncWeb3(
+        [
+            {"subscription": "sub-headers", "result": head1},
+            {"subscription": "sub-logs", "result": raw_log},
+            {"subscription": "sub-headers", "result": head2},
+        ]
+    )
+    block_tree = BlockTree()
+    raw_logs = asyncio.Queue()
+
+    await _do_listen_events(
+        w3,
+        block_tree,
+        _subscription_renv(),
+        [],
+        raw_logs,
+    )
+
+    assert len(block_tree.forks) == 1
+    blocks = block_tree.forks[0]
+    assert [block.number for block in blocks] == [0xC00FEE, 0xC00FEF]
+    assert all(isinstance(block.number, int) for block in blocks)
+
+    block, _ = raw_logs.get_nowait()
+    assert block.number == 0xC00FEE
+    assert block.timestamp == 0x6B293EF6
+    assert isinstance(block.timestamp, int)
+
+
+@pytest.mark.asyncio
+async def test_listen_events_normalizes_hex_log_quantities():
+    head1 = {
+        "hash": "0x" + "11" * 32,
+        "parentHash": "0x" + "00" * 32,
+        "number": 100,
+        "timestamp": 1000,
+    }
+    head2 = {
+        "hash": "0x" + "22" * 32,
+        "parentHash": "0x" + "11" * 32,
+        "number": 101,
+        "timestamp": 1010,
+    }
+    raw_log = {
+        "address": INVENTED_TOKEN_ADDRESS,
+        "topics": ["0x" + "aa" * 32],
+        "data": "0x1234",
+        "blockNumber": "0x64",
+        "transactionHash": "0x" + "bb" * 32,
+        "transactionIndex": "0x2",
+        "blockHash": head1["hash"],
+        "logIndex": "0x3",
+        "removed": False,
+    }
+    w3 = _FakeAsyncWeb3(
+        [
+            {"subscription": "sub-headers", "result": head1},
+            {"subscription": "sub-logs", "result": raw_log},
+            {"subscription": "sub-headers", "result": head2},
+        ]
+    )
+    raw_logs = asyncio.Queue()
+
+    await _do_listen_events(
+        w3,
+        BlockTree(),
+        _subscription_renv(),
+        [],
+        raw_logs,
+    )
+
+    block, logs = raw_logs.get_nowait()
+    assert block.number == 100
+    assert isinstance(block.number, int)
+    assert len(logs) == 1
+    log = logs[0]
+    assert log["blockNumber"] == 100
+    assert log["logIndex"] == 3
+    assert log["transactionIndex"] == 2
+    assert all(isinstance(log[field], int) for field in ("blockNumber", "logIndex", "transactionIndex"))
+    assert log["address"] == to_checksum_address(INVENTED_TOKEN_ADDRESS)
+    assert log["topics"] == [HexBytes("0x" + "aa" * 32)]
+    assert log["data"] == HexBytes("0x1234")
+    assert log["blockHash"] == HexBytes(head1["hash"])
+    assert log["transactionHash"] == HexBytes("0x" + "bb" * 32)
+    assert log["removed"] is False
