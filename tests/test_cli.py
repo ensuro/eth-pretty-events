@@ -1,8 +1,9 @@
 import argparse
 import asyncio
 import json
+import logging
 import os
-from collections import namedtuple
+from collections import defaultdict, namedtuple
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -365,13 +366,22 @@ INVENTED_TOKEN_ADDRESS = "0x1234567890abcdef1234567890abcdef12345678"
 
 
 class _FakeSubscriptionEth:
-    def __init__(self, header_sub_id="sub-headers"):
+    def __init__(self, header_sub_id="sub-headers", blocks=None):
         self.header_sub_id = header_sub_id
         self.calls = []
+        self.blocks = {str(k).lower(): v for k, v in (blocks or {}).items()}
+        self.get_block_calls = []
 
     async def subscribe(self, *args, **kwargs):
         self.calls.append((args, kwargs))
         return self.header_sub_id
+
+    async def get_block(self, block_identifier):
+        self.get_block_calls.append(block_identifier)
+        key = str(block_identifier).lower()
+        if key not in self.blocks:
+            raise KeyError(f"Block {block_identifier} not found")
+        return self.blocks[key]
 
 
 class _FakeSubscriptionSocket:
@@ -384,8 +394,8 @@ class _FakeSubscriptionSocket:
 
 
 class _FakeAsyncWeb3:
-    def __init__(self, payloads):
-        self.eth = _FakeSubscriptionEth()
+    def __init__(self, payloads, blocks=None):
+        self.eth = _FakeSubscriptionEth(blocks=blocks)
         self.socket = _FakeSubscriptionSocket(payloads)
 
     def is_connected(self):
@@ -461,10 +471,11 @@ async def test_listen_events_normalizes_hex_header_quantities():
         raw_logs,
     )
 
-    assert len(block_tree.forks) == 1
-    blocks = block_tree.forks[0]
-    assert [block.number for block in blocks] == [0xC00FEE, 0xC00FEF]
-    assert all(isinstance(block.number, int) for block in blocks)
+    assert len(block_tree.blocks) == 2
+    assert block_tree.blocks[head1["hash"]].number == 0xC00FEE
+    assert block_tree.blocks[head2["hash"]].number == 0xC00FEF
+    assert block_tree.head == head2["hash"]
+    assert all(isinstance(block.number, int) for block in block_tree.blocks.values())
 
     block, _ = raw_logs.get_nowait()
     assert block.number == 0xC00FEE
@@ -529,3 +540,188 @@ async def test_listen_events_normalizes_hex_log_quantities():
     assert log["blockHash"] == HexBytes(head1["hash"])
     assert log["transactionHash"] == HexBytes("0x" + "bb" * 32)
     assert log["removed"] is False
+
+
+def _subscription_log(block_number, block_hash, log_index=0, tx_suffix="bb"):
+    return {
+        "address": INVENTED_TOKEN_ADDRESS,
+        "topics": ["0x" + "aa" * 32],
+        "data": "0x1234",
+        "blockNumber": block_number,
+        "transactionHash": "0x" + tx_suffix * 32,
+        "transactionIndex": log_index,
+        "blockHash": block_hash,
+        "logIndex": log_index,
+        "removed": False,
+    }
+
+
+@pytest.mark.asyncio
+async def test_listen_events_backfills_missing_head_and_does_not_lose_logs():
+    head100 = _ankr_new_head("11", "00", 100, 1000)
+    head101 = _ankr_new_head("22", "11", 101, 1010)
+    missing_head102 = _ankr_new_head("33", "22", 102, 1020)
+    head103 = _ankr_new_head("44", "33", 103, 1030)
+    raw_log = _subscription_log(100, head100["hash"])
+    w3 = _FakeAsyncWeb3(
+        [
+            {"subscription": "sub-headers", "result": head100},
+            {"subscription": "sub-logs", "result": raw_log},
+            {"subscription": "sub-headers", "result": head101},
+            {"subscription": "sub-headers", "result": head103},
+        ],
+        blocks={missing_head102["hash"]: missing_head102},
+    )
+    raw_logs = asyncio.Queue()
+
+    await _do_listen_events(
+        w3,
+        BlockTree(),
+        _subscription_renv(n_confirmations=2),
+        [],
+        raw_logs,
+    )
+
+    assert [str(call).lower() for call in w3.eth.get_block_calls] == [missing_head102["hash"]]
+    block, logs = raw_logs.get_nowait()
+    assert block.number == 100
+    assert len(logs) == 1
+    assert raw_logs.empty()
+
+
+@pytest.mark.asyncio
+async def test_listen_events_drops_logs_from_real_orphan_with_proper_message(caplog):
+    head99 = _ankr_new_head("99", "88", 99, 990)
+    head100a = _ankr_new_head("aa", "99", 100, 1000)
+    head100b = _ankr_new_head("cc", "99", 100, 1000)
+    head101b = _ankr_new_head("dd", "cc", 101, 1010)
+    raw_log = _subscription_log(100, head100a["hash"])
+    w3 = _FakeAsyncWeb3(
+        [
+            {"subscription": "sub-headers", "result": head99},
+            {"subscription": "sub-headers", "result": head100a},
+            {"subscription": "sub-logs", "result": raw_log},
+            {"subscription": "sub-headers", "result": head100b},
+            {"subscription": "sub-headers", "result": head101b},
+        ]
+    )
+    raw_logs = asyncio.Queue()
+
+    with caplog.at_level(logging.INFO, logger="eth_pretty_events.cli"):
+        await _do_listen_events(
+            w3,
+            BlockTree(),
+            _subscription_renv(n_confirmations=5),
+            [],
+            raw_logs,
+        )
+
+    assert raw_logs.empty()
+    assert f"Dropping logs in non confirmed fork 100: {head100a['hash']}" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_listen_events_groups_logs_received_before_head():
+    head100 = _ankr_new_head("11", "00", 100, 1000)
+    head101 = _ankr_new_head("22", "11", 101, 1010)
+    log1 = _subscription_log(100, head100["hash"], log_index=0, tx_suffix="bb")
+    log2 = _subscription_log(100, head100["hash"], log_index=1, tx_suffix="cc")
+    w3 = _FakeAsyncWeb3(
+        [
+            {"subscription": "sub-logs", "result": log1},
+            {"subscription": "sub-headers", "result": head100},
+            {"subscription": "sub-logs", "result": log2},
+            {"subscription": "sub-headers", "result": head101},
+        ]
+    )
+    raw_logs = asyncio.Queue()
+
+    await _do_listen_events(
+        w3,
+        BlockTree(),
+        _subscription_renv(n_confirmations=1),
+        [],
+        raw_logs,
+    )
+
+    block, logs = raw_logs.get_nowait()
+    assert block.number == 100
+    assert len(logs) == 2
+    assert raw_logs.empty()
+
+
+@pytest.mark.asyncio
+async def test_listen_events_keeps_pending_logs_across_reconnects():
+    head100 = _ankr_new_head("11", "00", 100, 1000)
+    head101 = _ankr_new_head("22", "11", 101, 1010)
+    head102 = _ankr_new_head("33", "22", 102, 1020)
+    raw_log = _subscription_log(100, head100["hash"])
+    block_tree = BlockTree()
+    raw_logs = asyncio.Queue()
+    waitlist_logs = defaultdict(list)
+    timestamp_cache = {}
+
+    w3_first = _FakeAsyncWeb3(
+        [
+            {"subscription": "sub-logs", "result": raw_log},
+            {"subscription": "sub-headers", "result": head100},
+        ]
+    )
+    await _do_listen_events(
+        w3_first,
+        block_tree,
+        _subscription_renv(n_confirmations=2),
+        [],
+        raw_logs,
+        waitlist_logs=waitlist_logs,
+        timestamp_cache=timestamp_cache,
+    )
+
+    assert raw_logs.empty()
+    w3_second = _FakeAsyncWeb3(
+        [
+            {"subscription": "sub-headers", "result": head101},
+            {"subscription": "sub-headers", "result": head102},
+        ]
+    )
+    await _do_listen_events(
+        w3_second,
+        block_tree,
+        _subscription_renv(n_confirmations=2),
+        [],
+        raw_logs,
+        waitlist_logs=waitlist_logs,
+        timestamp_cache=timestamp_cache,
+    )
+
+    block, logs = raw_logs.get_nowait()
+    assert block.number == 100
+    assert block.timestamp == 1000
+    assert len(logs) == 1
+
+
+@pytest.mark.asyncio
+async def test_listen_events_cleanup_does_not_drop_pending_logs():
+    head100 = _ankr_new_head("11", "00", 100, 1000)
+    head101 = _ankr_new_head("22", "11", 101, 1010)
+    head102 = _ankr_new_head("33", "22", 102, 1020)
+    head103 = _ankr_new_head("44", "33", 103, 1030)
+    raw_log = _subscription_log(100, head100["hash"])
+    w3 = _FakeAsyncWeb3(
+        [
+            {"subscription": "sub-headers", "result": head100},
+            {"subscription": "sub-logs", "result": raw_log},
+            {"subscription": "sub-headers", "result": head101},
+            {"subscription": "sub-headers", "result": head102},
+            {"subscription": "sub-headers", "result": head103},
+        ]
+    )
+    renv = _subscription_renv(n_confirmations=3)
+    renv.args.block_tree_cleanup = 1
+    raw_logs = asyncio.Queue()
+
+    await _do_listen_events(w3, BlockTree(), renv, [], raw_logs)
+
+    block, logs = raw_logs.get_nowait()
+    assert block.number == 100
+    assert len(logs) == 1

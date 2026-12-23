@@ -173,16 +173,66 @@ def setup_rendering_env(args) -> RenderingEnv:
     )
 
 
+_MAX_BACKFILL_BLOCKS = 512
+
+
+def _is_ancestor(block_tree: BlockTree, ancestor_hash: Hash, descendant_hash: Hash) -> bool:
+    current = block_tree.blocks.get(descendant_hash)
+    seen = set()
+    while current is not None and current.hash not in seen:
+        if current.hash == ancestor_hash:
+            return True
+        seen.add(current.hash)
+        if current.parent_hash is None:
+            return False
+        current = block_tree.blocks.get(current.parent_hash)
+    return False
+
+
+async def _backfill_missing_ancestors(
+    w3: AsyncWeb3,
+    block_tree: BlockTree,
+    parent_hash: Hash,
+    timestamp_cache: dict[Hash, int],
+    chain: Chain,
+) -> int:
+    backfilled = 0
+    while parent_hash not in block_tree.blocks and int(parent_hash, 16) != 0:
+        if backfilled >= _MAX_BACKFILL_BLOCKS:
+            _logger.warning(f"Stopped backfilling at {parent_hash}: exceeded {_MAX_BACKFILL_BLOCKS} blocks")
+            break
+        try:
+            raw_block = await w3.eth.get_block(parent_hash)
+        except Exception as err:
+            _logger.warning(f"Could not fetch missing ancestor block {parent_hash}: {err}")
+            break
+        ancestor = Block(
+            Hash(raw_block["hash"]),
+            _to_int(raw_block["timestamp"]),
+            _to_int(raw_block["number"]),
+            chain,
+        )
+        ancestor_parent_hash = Hash(raw_block["parentHash"])
+        timestamp_cache[ancestor.hash] = ancestor.timestamp
+        block_tree.add_block(ancestor.number, ancestor_parent_hash, ancestor.hash)
+        parent_hash = ancestor_parent_hash
+        backfilled += 1
+    if backfilled:
+        _logger.info(f"Backfilled {backfilled} missing block(s)")
+    return backfilled
+
+
 async def _do_listen_events(
     w3: AsyncWeb3,
     block_tree: BlockTree,
     renv: RenderingEnv,
     subscriptions: list,
     raw_logs: asyncio.Queue[Tuple[Block, List[web3types.LogReceipt]]],
+    waitlist_logs: Optional[dict[Tuple[int, Hash], List]] = None,
+    timestamp_cache: Optional[dict[Hash, int]] = None,
 ):
     block_headers_sub_id = await w3.eth.subscribe("newHeads")
     _logger.info(f"Block Headers Subscription: {block_headers_sub_id}")
-    last_fork_number = None
 
     blocks_seen = 0
 
@@ -197,8 +247,10 @@ async def _do_listen_events(
         )
         _logger.info(f"Subscription for {name}: {log_subscriptions[name]}")
 
-    waitlist_logs: dict[Block, List] = defaultdict(list)
-    timestamp_cache: dict[Hash, int] = {}  # TODO: add some cleanup
+    if waitlist_logs is None:
+        waitlist_logs = defaultdict(list)
+    if timestamp_cache is None:
+        timestamp_cache = {}
 
     async for payload in w3.socket.process_subscriptions():
         if payload["subscription"] == block_headers_sub_id:
@@ -214,36 +266,50 @@ async def _do_listen_events(
             )
             timestamp_cache[block.hash] = block.timestamp
             parent_hash = Hash(raw_block["parentHash"])
-            fork_number = block_tree.add_block(block.number, parent_hash, block.hash)
-            if fork_number != last_fork_number:
+            previous_head = block_tree.head
+            if block_tree.blocks and parent_hash not in block_tree.blocks:
+                _logger.info(f"Missing parent {parent_hash} for block {block.number}, backfilling")
+                await _backfill_missing_ancestors(w3, block_tree, parent_hash, timestamp_cache, renv.chain)
+            block_tree.add_block(block.number, parent_hash, block.hash)
+            if (
+                previous_head is not None
+                and block_tree.head == block.hash
+                and not _is_ancestor(block_tree, previous_head, block.hash)
+            ):
                 _logger.info(f"New fork found {block.number}: {parent_hash} => {block.hash}")
-                last_fork_number = fork_number
 
             # Block tree cleanup, needed to release memory and to drop forked logs
             if blocks_seen % renv.args.block_tree_cleanup == 0:
-                block_tree.clean(renv.args.block_tree_cleanup)
+                protected = [block_hash for _, block_hash in waitlist_logs]
+                block_tree.clean(
+                    max(renv.args.block_tree_cleanup, renv.args.n_confirmations + 1),
+                    protected=protected,
+                )
 
             # Pushes to the queue the logs that have enough confirmations
-            for block in sorted(waitlist_logs.keys(), key=lambda x: x.number):
-                confirmations = block_tree.confirmations(block.number, block.hash)
+            for block_key in sorted(waitlist_logs.keys(), key=lambda x: (x[0], x[1])):
+                block_number, block_hash = block_key
+                confirmations = block_tree.confirmations(block_number, block_hash)
+                if confirmations is None:
+                    # Unknown yet (e.g. missing ancestor); keep waiting and don't drop
+                    continue
                 if confirmations >= 0 and confirmations < renv.args.n_confirmations:
                     continue  # TODO: check if break would be better
-                payloads = waitlist_logs.pop(block)
+                payloads = waitlist_logs.pop(block_key)
                 if confirmations == -1:
                     # Drop logs, they were part of a deleted fork
-                    _logger.info("Droping logs in non confirmed fork {block_number}: {block_hash}")
+                    _logger.info(f"Dropping logs in non confirmed fork {block_number}: {block_hash}")
                     for pl in payloads:
                         print(json.dumps(pl, cls=Web3JsonEncoder, indent=2))
                 else:  # confirmations >= renv.args.n_confirmations:
-                    if block.timestamp is None:
-                        block.timestamp = timestamp_cache[block.hash]
+                    timestamp = timestamp_cache.get(block_hash)
+                    block = Block(block_hash, timestamp, block_number, renv.chain)
                     await raw_logs.put((block, [pl["result"] for pl in payloads]))
         else:
             raw_log = _normalize_raw_log(payload["result"])
             block_hash = Hash(raw_log["blockHash"])
-            timestamp = timestamp_cache.get(block_hash, None)
-            block = Block(block_hash, timestamp, raw_log["blockNumber"], renv.chain)
-            waitlist_logs[block].append({**payload, "result": raw_log})
+            block_number = raw_log["blockNumber"]
+            waitlist_logs[(block_number, block_hash)].append({**payload, "result": raw_log})
 
     assert w3.is_connected()
 
@@ -332,7 +398,20 @@ async def listen_events(args):
     output_queues, output_workers = setup_outputs(renv)
 
     parse_worker = parse_raw_events(renv, raw_logs, output_queues)
-    listen_worker = _websocket_loop(ws_url, lambda w3: _do_listen_events(w3, block_tree, renv, subscriptions, raw_logs))
+    waitlist_logs = defaultdict(list)
+    timestamp_cache = {}
+    listen_worker = _websocket_loop(
+        ws_url,
+        lambda w3: _do_listen_events(
+            w3,
+            block_tree,
+            renv,
+            subscriptions,
+            raw_logs,
+            waitlist_logs=waitlist_logs,
+            timestamp_cache=timestamp_cache,
+        ),
+    )
     await asyncio.gather(listen_worker, parse_worker, *output_workers)
 
 

@@ -1,5 +1,5 @@
 from dataclasses import dataclass, field
-from typing import List
+from typing import Dict, Iterable, Optional
 
 from .types import Hash
 
@@ -8,72 +8,84 @@ from .types import Hash
 class Block:
     number: int
     hash: Hash
+    parent_hash: Optional[Hash] = None
 
 
-@dataclass(frozen=True)
+@dataclass
 class BlockTree:
-    forks: List[List[Block]] = field(default_factory=list)
+    blocks: Dict[Hash, Block] = field(default_factory=dict)
+    head: Optional[Hash] = None
 
-    def confirmations(self, number: int, hash: Hash) -> int:
-        for f in self.forks:
-            last_block = f[-1]
-            if number > last_block.number:
-                continue
-            else:
-                blocks_back = last_block.number - number + 1
-                if len(f) < blocks_back:
-                    continue
-                elif f[-blocks_back].hash == hash:
-                    return blocks_back - 1
-                else:
-                    continue
-        return -1
-
-    def add_block(self, number: int, parent_hash: Hash, hash: Hash):
+    def add_block(self, number: int, parent_hash: Optional[Hash], hash: Hash) -> None:
         """
         Adds a new block to the BlockTree.
 
-        The resulting .forks structure has the following invariants:
-        1. len(f) > 0 for f in self.forks
-        2. f[i+1].number = f[i].number + 1
-        3. f[i+1].hash is a block with parent_hash = f[i].hash
-
-        Returns the number of fork where the block was added
+        Blocks are stored by hash with a link to their parent. The head is the
+        most recently seen block with the highest number.
         """
-        for i, f in enumerate(self.forks):
-            last_block = f[-1]
-            if last_block.number == number - 1 and last_block.hash == parent_hash:
-                f.append(Block(number, hash))
-                return i
-        else:  # adds a new fork
-            ret = len(self.forks)
-            self.forks.append([Block(number, hash)])
-            return ret
+        if hash in self.blocks:
+            return
 
-    def clean(self, older_than_blocks):
+        self.blocks[hash] = Block(number=number, hash=hash, parent_hash=parent_hash)
+        if self.head is None:
+            self.head = hash
+        else:
+            head_number = self.blocks[self.head].number
+            if number >= head_number:
+                self.head = hash
+
+    def confirmations(self, number: int, hash: Hash) -> Optional[int]:
         """
-        Cleans blocks older than X blocks from the last one
-
-        Used to avoid increasing the memory usage forever
+        Returns the number of confirmations of the block (number, hash) on the
+        canonical chain, or:
+          - -1 if the canonical chain has a different block at that height (orphaned)
+          - None if the answer is unknown because the chain is not linked down to
+            that height (missing ancestor, future block, empty tree)
         """
-        max_block_number = max(f[-1].number for f in self.forks)
-        clean_older_than = max_block_number - older_than_blocks
-        forks_to_remove = []
-        for i, f in enumerate(self.forks):
-            if clean_older_than > f[-1].number:
-                forks_to_remove.append(i)
-            elif f[0].number < clean_older_than:
-                f[0 : clean_older_than - f[0].number] = []
+        if self.head is None:
+            return None
 
-        for i in reversed(forks_to_remove):
-            self.forks.pop(i)
+        head_block = self.blocks.get(self.head)
+        if head_block is None or number > head_block.number:
+            return None
+
+        current = head_block
+        while current.number > number:
+            if current.parent_hash is None:
+                return None
+            parent = self.blocks.get(current.parent_hash)
+            if parent is None or parent.number != current.number - 1:
+                return None
+            current = parent
+
+        if current.hash == hash:
+            return head_block.number - number
+        return -1
+
+    def clean(self, older_than_blocks: int, protected: Iterable[Hash] = ()) -> None:
+        """
+        Removes blocks older than X blocks from the head, except protected ones.
+
+        Used to avoid increasing the memory usage forever.
+        """
+        if self.head is None:
+            return
+
+        head_number = self.blocks[self.head].number
+        clean_older_than = head_number - older_than_blocks
+        protected_hashes = set(protected)
+        to_remove = [
+            block_hash
+            for block_hash, block in self.blocks.items()
+            if block.number < clean_older_than and block_hash not in protected_hashes
+        ]
+        for block_hash in to_remove:
+            del self.blocks[block_hash]
 
     def dump(self, with_confirmations=True):
-        for i, f in enumerate(self.forks):
-            print(f"********** Fork {i} *************")
-            for block in f:
-                if with_confirmations:
-                    confirmations = self.confirmations(block.number, block.hash)
-                    print(f"- {block.number} ({block.hash}) - {confirmations} confirmations")
-                else:
-                    print(f"- {block.number} ({block.hash})")
+        for i, block in enumerate(sorted(self.blocks.values(), key=lambda b: (b.number, b.hash))):
+            if with_confirmations:
+                confirmations = self.confirmations(block.number, block.hash)
+                print(f"- {block.number} ({block.hash}) - {confirmations} confirmations")
+            else:
+                print(f"- {block.number} ({block.hash})")
